@@ -10,7 +10,7 @@ import pickle
 from sklearn.model_selection import StratifiedKFold, train_test_split
 import torch.nn as nn
 from sklearn.preprocessing import LabelEncoder, QuantileTransformer
-from dgl.dataloading import MultiLayerFullNeighborSampler
+from dgl.dataloading import MultiLayerNeighborSampler
 from dgl.dataloading import NodeDataLoader
 from torch.optim.lr_scheduler import MultiStepLR
 from .gtan_model import GraphAttnModel
@@ -21,26 +21,35 @@ def gtan_main(feat_df, graph, train_idx, test_idx, labels, args, cat_features):
     device = args['device']
     graph = graph.to(device)
     oof_predictions = torch.from_numpy(
-        np.zeros([len(feat_df), 2])).float().to(device)
+        np.zeros([feat_df.shape[0], 2])).float().to(device)
     test_predictions = torch.from_numpy(
-        np.zeros([len(feat_df), 2])).float().to(device)
+        np.zeros([feat_df.shape[0], 2])).float().to(device)
     kfold = StratifiedKFold(
         n_splits=args['n_fold'], shuffle=True, random_state=args['seed'])
 
-    y_target = labels.iloc[train_idx].values
-    num_feat = torch.from_numpy(feat_df.values).float().to(device)
-    cat_feat = {col: torch.from_numpy(feat_df[col].values).long().to(
-        device) for col in cat_features}
-
+    y_target = labels[train_idx]
+    if hasattr(feat_df, "values"):
+        num_feat = torch.from_numpy(feat_df.values).float().to(device)
+        cat_feat = {col: torch.from_numpy(feat_df[col].values).long().to(device) for col in cat_features}
+    else:  # handle scipy sparse or numpy array
+        num_feat = torch.from_numpy(feat_df.toarray()).float().to(device)
+        cat_feat = {}  # (If you have no categorical features)
     y = labels
-    labels = torch.from_numpy(y.values).long().to(device)
+    if hasattr(y, "values"):
+        labels = torch.from_numpy(y.values).long().to(device)
+    else:
+        labels = torch.from_numpy(y).long().to(device)
+
     loss_fn = nn.CrossEntropyLoss().to(device)
-    for fold, (trn_idx, val_idx) in enumerate(kfold.split(feat_df.iloc[train_idx], y_target)):
+
+    for fold, (trn_idx, val_idx) in enumerate(kfold.split(feat_df[train_idx], y_target)):
         print(f'Training fold {fold + 1}')
         trn_ind, val_ind = torch.from_numpy(np.array(train_idx)[trn_idx]).long().to(
             device), torch.from_numpy(np.array(train_idx)[val_idx]).long().to(device)
 
-        train_sampler = MultiLayerFullNeighborSampler(args['n_layers'])
+        fanout = [2 for _ in range(args['n_layers'])]  # Or set to [3,3], etc.
+        train_sampler = MultiLayerNeighborSampler(fanout)
+
         train_dataloader = NodeDataLoader(graph,
                                           trn_ind,
                                           train_sampler,
@@ -51,7 +60,9 @@ def gtan_main(feat_df, graph, train_idx, test_idx, labels, args, cat_features):
                                           drop_last=False,
                                           num_workers=0
                                           )
-        val_sampler = MultiLayerFullNeighborSampler(args['n_layers'])
+        
+        val_sampler = MultiLayerNeighborSampler(fanout)
+
         val_dataloader = NodeDataLoader(graph,
                                         val_ind,
                                         val_sampler,
@@ -176,7 +187,9 @@ def gtan_main(feat_df, graph, train_idx, test_idx, labels, args, cat_features):
                 break
         print("Best val_loss is: {:.7f}".format(earlystoper.best_cv))
         test_ind = torch.from_numpy(np.array(test_idx)).long().to(device)
-        test_sampler = MultiLayerFullNeighborSampler(args['n_layers'])
+
+        test_sampler = MultiLayerNeighborSampler(fanout)
+
         test_dataloader = NodeDataLoader(graph,
                                          test_ind,
                                          test_sampler,
@@ -336,5 +349,33 @@ def load_gtan_data(dataset: str, test_size: float):
             feat_data.to_numpy()).to(torch.float32)
         graph_path = prefix + "graph-{}.bin".format(dataset)
         dgl.data.utils.save_graphs(graph_path, [g])
+
+    elif dataset == 'ieee':
+        import scipy.sparse as sp
+        features = sp.load_npz(os.path.join(prefix, "ieee_features.npz")).tolil()
+        labels = np.load(os.path.join(prefix, "ieee_label.npy"))
+        try:
+            adj_matrix = np.load(os.path.join(prefix, "ieee_adj_matrix.npy"))
+            # Convert dense to sparse COO for DGL
+            adj_matrix = sp.coo_matrix(adj_matrix)
+        except FileNotFoundError:
+            adj_matrix = sp.load_npz(os.path.join(prefix, "ieee_adj_matrix.npz")).tocoo()
+
+        # Create DGLGraph from adjacency
+        src = adj_matrix.row
+        dst = adj_matrix.col
+        n_nodes = features.shape[0]      # <--- ensure this matches everywhere!
+        g = dgl.graph((src, dst), num_nodes=n_nodes)
+        g = dgl.add_self_loop(g)
+
+        idx = np.arange(n_nodes)
+        np.random.seed(42)
+        np.random.shuffle(idx)
+        split = int(n_nodes * 0.8)
+        train_idx = idx[:split]
+        test_idx = idx[split:]
+        feat_data = features
+        cat_features = []
+
 
     return feat_data, labels, train_idx, test_idx, g, cat_features
